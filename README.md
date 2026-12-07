@@ -57,3 +57,15 @@ This repo includes a `render.yaml` Blueprint. After pushing to GitHub:
 4. Add env vars (see `.env.example`).
 
 See `render.yaml` for the full infrastructure definition.
+
+## Deploy with Docker (self-hosted)
+
+This repo also ships with a `Dockerfile` for self-hosting on the `sachithm.com` VPS.
+
+- **Served at:** `money.sachithm.com`
+- **Orchestration:** the `sachithm-deploy` repo (`docker-compose.yml`) builds and runs this image
+- **Database:** PostgreSQL (shared VPS instance, `memoney` database) — injected via `DATABASE_URL`
+- **Build:** `npm run build` (the Dockerfile sets a dummy `DATABASE_URL` so the build selects the Postgres adapter; the real URL is injected at runtime)
+- **Startup:** the entrypoint runs `prisma db push` (waits for Postgres) then `npm start`
+
+See `.env.example` for the full list of environment variables.
