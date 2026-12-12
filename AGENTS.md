@@ -25,11 +25,11 @@ for balance tracking, income/expense logging, and a net-worth time-series chart.
 | Language | TypeScript 5 |
 | Styling | Tailwind CSS v4 (`@tailwindcss/postcss` PostCSS plugin) |
 | ORM | **Prisma 7** with driver adapters |
-| Database | SQLite (local dev) → PostgreSQL (production on Render) |
+| Database | SQLite (local dev) → PostgreSQL (production, Docker Postgres container) |
 | Charts | recharts (AreaChart for net-worth graph) |
 | Auth/OAuth | `jose` (JWT signing), `node:crypto` (HMAC webhook verification) |
 | Testing | Vitest + Testing Library (unit), Playwright (E2E) |
-| Deployment | Render (web service + managed Postgres) |
+| Deployment | Hetzner CAX11 **ARM64** VPS — Docker + Compose, Caddy reverse proxy, Postgres container (orchestrated by the `sachithm-deploy` repo) |
 
 ## Directory Structure
 
@@ -148,12 +148,14 @@ Each calculator is a standalone client component following the same pattern:
 
 ## Environment Variables
 
-See `.env.example` for the full template. In production (Render):
+See `.env.example` for the full template. In production (Hetzner VPS, via
+`sachithm-deploy`) the real values live in `/opt/sachithm/.env` on the server
+and are injected by `docker-compose.yml`:
 
 | Variable | Required | Notes |
 |---|---|---|
-| `DATABASE_URL` | Yes | Render Postgres connection string (auto-set via `fromDatabase`) |
-| `NEXTAUTH_URL` | Yes | Public app URL (update after first deploy) |
+| `DATABASE_URL` | Yes | Postgres connection string injected by compose (`postgres:5432/memoney`) |
+| `NEXTAUTH_URL` | Yes | Public app URL — `https://money.sachithm.com` |
 | `TRUELAYER_CLIENT_ID` | Yes | TrueLayer sandbox app client ID |
 | `TRUELAYER_CLIENT_SECRET` | Yes | TrueLayer client secret |
 | `TRUELAYER_WEBHOOK_SECRET` | Yes | For verifying TrueLayer webhook signatures |
@@ -197,8 +199,9 @@ npx prisma migrate dev  # after changing schema.prisma
 - `prisma/schema.prisma` — dev schema (`provider = "sqlite"`). Local migrations
   are SQLite-specific (PRAGMA, DATETIME).
 - `prisma/schema.production.prisma` — production schema (`provider =
-  "postgresql"`). Used by the Render build for `prisma generate` and
-  `prisma db push`. Keep in sync with the dev schema when adding models.
+  "postgresql"`). Used by the Docker image for `prisma generate`, and at
+  container startup for `prisma db push`. Keep in sync with the dev schema
+  when adding models.
 
 ### Testing
 - **Unit tests**: Vitest (`vitest.config.ts` + `vitest.setup.ts`). Tests live
@@ -208,30 +211,58 @@ npx prisma migrate dev  # after changing schema.prisma
 - **E2E tests**: Playwright (`e2e/tests/app.spec.ts`). Requires the dev server
   running on `localhost:3000`.
 
-## Deployment (Render)
+## Deployment (Hetzner VPS)
 
-The repo is pre-configured for Render via `render.yaml` (Blueprint / IaC).
-See the README.md for step-by-step instructions.
+The live deployment runs on the shared **Hetzner CAX11 VPS** (`178.105.82.59`,
+**ARM64/aarch64**, Ubuntu) as **Docker + Compose** services behind a **Caddy**
+reverse proxy (automatic HTTPS), with **Postgres in a container**. It is served
+at `https://money.sachithm.com`.
 
-**Build command** (from render.yaml):
+Deployment is managed from the separate **`sachithm-deploy`** repo (on the server
+the deploy dir is `/opt/sachithm`); that repo's `AGENTS.md` and `README.md` are
+the **source of truth** for infrastructure. This repo only supplies the app
+source and its `Dockerfile`.
+
+**Build** (inside the image — see `Dockerfile`):
 ```bash
-npm install --include=dev
+npm install
 npx prisma generate --schema prisma/schema.production.prisma
-npx prisma db push --schema prisma/schema.production.prisma
 npm run build
 ```
 
+**Deploy/update** (on the server, which is ARM64 — always build there):
+```bash
+cd /opt/sachithm
+docker compose build memoney
+docker compose up -d
+docker compose logs -f memoney
+```
+
+The container entrypoint runs `prisma db push` (retrying until Postgres is
+ready) and then `npm start`.
+
 **Key deployment notes**:
-1. `@tailwindcss/postcss` and `tailwindcss` are in `dependencies` (not
-   devDependencies) because Render sets `NODE_ENV=production` which makes
-   npm skip devDependencies by default.
-2. Next.js 16 removed `next lint` and the `eslint` next.config.js option.
+1. **Build on the ARM64 server, never on x86** — cross-built images won't run
+   on the VPS.
+2. The Dockerfile sets a dummy `DATABASE_URL`
+   (`postgresql://build:build@localhost:5432/memoney`) before `npm run build`
+   so the build picks the Postgres adapter matching the generated client. With
+   no `DATABASE_URL`, `src/lib/prisma.ts` falls back to the SQLite adapter and
+   the build fails with "adapter libsql not compatible with provider postgres".
+   The real URL is injected by compose at runtime.
+3. The base `node:*-slim` image lacks OpenSSL; the Dockerfile installs it
+   (`apt-get install openssl`). The "Prisma failed to detect libssl" warning is
+   otherwise harmless for the driver-adapter setup.
+4. `@tailwindcss/postcss` and `tailwindcss` are in `dependencies` (not
+   devDependencies) because production builds set `NODE_ENV=production`, which
+   makes npm skip devDependencies by default.
+5. Next.js 16 removed `next lint` and the `eslint` next.config.js option.
    ESLint is configured via `eslint.config.mjs` and run via the ESLint CLI
    (not during `next build`).
-3. `prisma db push` is used instead of `prisma migrate deploy` because
+6. `prisma db push` is used instead of `prisma migrate deploy` because
    existing migration SQL files are SQLite-specific and can't run against
    Postgres. The `schema.production.prisma` file drives the Postgres schema.
-4. Calculator pages use `<Suspense>` wrappers because their client components
+7. Calculator pages use `<Suspense>` wrappers because their client components
    call `useSearchParams()` — required by Next.js 16.
 
 ## Common Gotchas for AI Agents
@@ -245,9 +276,10 @@ npm run build
    this with a serialized promise queue. Don't add uncached T212 API calls.
 4. **Webhook signatures** — Always verify with `verifyWebhookSignatureWithTimestamp()`
    in `src/lib/truelayer.ts`. Never trust webhook payloads without verification.
-5. **`NEXTAUTH_URL` on Render** — Must be set to the actual Render URL after
-   first deploy, or internal `fetch()` calls from server components to API
-   routes will fail.
+5. **`NEXTAUTH_URL` on the VPS** — Must be set to the public URL
+   (`https://money.sachithm.com`; set in the deploy repo's
+   `docker-compose.yml`), or internal `fetch()` calls from server components
+   to API routes will fail.
 6. **SQLite vs Postgres** — Local dev uses SQLite. The Prisma client adapter
    is selected at runtime based on `DATABASE_URL` prefix. Don't assume
    Postgres-specific SQL features are available in local dev or vice versa.
